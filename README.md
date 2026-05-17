@@ -21,14 +21,35 @@ runtime callable from BEAM.
 | **Mac**: NIF compiles, loads, runs YOLOv8n at **~25ms / inference** through Metal-SPIR-V | ✅ working |
 | **Android arm64**: NIF cross-compiles to a 7.8 MB `.so` | ✅ working |
 | **Android arm64**: standalone `iree-run-module` runs YOLOv8n at **~1.67s / inference** on the Moto BXM-8-256 CPU | ✅ working |
-| **Android arm64**: dynamically loading the NIF into Mob's running BEAM | ⏸ blocked on the same NIF-symbol-resolution issue that NxVulkan hit |
+| **Android arm64**: dynamically loading the NIF into Mob's running BEAM | ⏸ blocked: Bionic's `dlopen` can't resolve `enif_*` cross-`.so` boundaries (same wall NxVulkan hit) |
 
-The last piece is the integration story, not the runtime. Same fix
-class as [rustler PR #726](https://github.com/rusterlium/rustler/pull/726):
-the NIF .so needs to resolve `enif_*` symbols from the statically-
-linked ERTS in the Mob app launcher. mob_dev's existing static-NIF
-pipeline solves this for rustler crates today; extending it to bundle
-the C NIF + IREE's stack of static libraries is the natural next step.
+The last piece is the integration story, not the runtime. Diagnostic
+trail confirmed:
+
+1. `/data/local/tmp/*.so` won't `dlopen` from app processes —
+   Android SELinux rule (`Permission denied` on segment 2 map).
+   Fix: put the .so under the app's own `/data/data/<pkg>/files/`.
+2. With the .so in the right place it maps fine, then fails on
+   `cannot locate symbol "enif_open_resource_type"`. The launcher
+   (`libnxeigen_probe.so`) DOES export all 176 `enif_*` symbols
+   (`llvm-nm -D --defined-only | grep -c "T enif_"` = 176), but
+   Android's strict linker namespaces mean dlopen'd `.so`'s can't
+   reach them without an explicit `DT_NEEDED` dependency.
+
+Three fix patterns:
+
+* **Mob static-NIF integration (recommended)** — extend mob_dev's
+  existing rustler/Zig pipeline to handle C-NIF-with-libs. The NIF
+  source + IREE's static libs get linked INTO the launcher binary
+  alongside ERTS, so symbol resolution is just normal linking. No
+  dlopen, no Bionic namespace games. Same pattern that already
+  works for nx_vulkan.
+* **rustler-PR-#726-style runtime resolution** — at NIF load,
+  `dlsym(RTLD_DEFAULT, "enif_xxx")` for every API call, route
+  through function pointers. Works around Bionic; LOTS of
+  boilerplate for 30+ enif_* functions.
+* **Add launcher .so as `DT_NEEDED` of libiree_nif.so** — fragile,
+  the launcher path is APK-versioned.
 
 ## Build
 
